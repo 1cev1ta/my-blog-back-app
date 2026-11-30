@@ -15,12 +15,18 @@ import ru.yandex.practicum.blog.model.PostSearchCriteria;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -45,6 +51,54 @@ class PostQueryDaoIntegrationTest {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
+
+    @Test
+    void serializesConcurrentFirstImageUploads() throws Exception {
+        Post post = savePost("Post", "Text");
+        PostImage first = new PostImage(post.getId(), "first.png", "image/png", new byte[]{1, 2});
+        PostImage second = new PostImage(post.getId(), "second.jpg", "image/jpeg", new byte[]{3, 4, 5});
+        CountDownLatch firstSaved = new CountDownLatch(1);
+        CountDownLatch secondStarted = new CountDownLatch(1);
+        CountDownLatch commitFirst = new CountDownLatch(1);
+        TransactionTemplate transaction = new TransactionTemplate(transactionManager);
+
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var firstUpload = executor.submit(() -> transaction.executeWithoutResult(status -> {
+                postImageDao.save(first);
+                firstSaved.countDown();
+                try {
+                    assertTrue(commitFirst.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(exception);
+                }
+            }));
+            try {
+                assertTrue(firstSaved.await(10, TimeUnit.SECONDS));
+                var secondUpload = executor.submit(() -> transaction.executeWithoutResult(status -> {
+                    secondStarted.countDown();
+                    postImageDao.save(second);
+                }));
+                assertTrue(secondStarted.await(10, TimeUnit.SECONDS));
+                assertThrows(java.util.concurrent.TimeoutException.class,
+                        () -> secondUpload.get(200, TimeUnit.MILLISECONDS));
+                commitFirst.countDown();
+                firstUpload.get(10, TimeUnit.SECONDS);
+                secondUpload.get(10, TimeUnit.SECONDS);
+            } finally {
+                commitFirst.countDown();
+            }
+        }
+
+        PostImage saved = postImageDao.findByPostId(post.getId()).orElseThrow();
+        assertEquals(second.filename(), saved.filename());
+        assertEquals(second.contentType(), saved.contentType());
+        assertArrayEquals(second.data(), saved.data());
+        assertEquals(1L, countImages(post.getId()));
+    }
 
     @Test
     void findsPostsByTitleSubstringAndTagsWithAndLogic() {
