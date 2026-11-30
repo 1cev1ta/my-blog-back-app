@@ -11,6 +11,8 @@ public interface PostQueryDao {
 
     long count(PostSearchCriteria criteria);
 
+    boolean updateContent(long postId, String title, String text);
+
     boolean incrementLikes(long postId);
 
     Long findLikesCount(long postId);
