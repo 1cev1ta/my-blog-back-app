@@ -20,6 +20,15 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.core.namedparam.SqlParameterSource;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -55,32 +64,42 @@ class PostQueryDaoIntegrationTest {
     @Autowired
     private PlatformTransactionManager transactionManager;
 
+    @Autowired
+    private NamedParameterJdbcTemplate namedJdbcTemplate;
+
     @Test
     void serializesConcurrentFirstImageUploads() throws Exception {
         Post post = savePost("Post", "Text");
         PostImage first = new PostImage(post.getId(), "first.png", "image/png", new byte[]{1, 2});
         PostImage second = new PostImage(post.getId(), "second.jpg", "image/jpeg", new byte[]{3, 4, 5});
-        CountDownLatch firstSaved = new CountDownLatch(1);
+        CountDownLatch firstUpdate = new CountDownLatch(1);
         CountDownLatch secondStarted = new CountDownLatch(1);
         CountDownLatch commitFirst = new CountDownLatch(1);
         TransactionTemplate transaction = new TransactionTemplate(transactionManager);
+        AtomicBoolean pauseFirstUpdate = new AtomicBoolean(true);
+        NamedParameterJdbcTemplate delayedJdbc = mock(
+                NamedParameterJdbcTemplate.class, delegatesTo(namedJdbcTemplate));
+        doAnswer(invocation -> {
+            String sql = invocation.getArgument(0);
+            int updated = namedJdbcTemplate.update(sql, (SqlParameterSource) invocation.getArgument(1));
+            if (sql.startsWith("UPDATE post_images") && pauseFirstUpdate.compareAndSet(true, false)) {
+                assertEquals(0, updated);
+                firstUpdate.countDown();
+                assertTrue(commitFirst.await(10, TimeUnit.SECONDS));
+            }
+            return updated;
+        }).when(delayedJdbc).update(anyString(), any(SqlParameterSource.class));
+        JdbcPostImageDao imageDao = new JdbcPostImageDao(delayedJdbc);
 
         try (var executor = Executors.newFixedThreadPool(2)) {
             var firstUpload = executor.submit(() -> transaction.executeWithoutResult(status -> {
-                postImageDao.save(first);
-                firstSaved.countDown();
-                try {
-                    assertTrue(commitFirst.await(10, TimeUnit.SECONDS));
-                } catch (InterruptedException exception) {
-                    Thread.currentThread().interrupt();
-                    throw new IllegalStateException(exception);
-                }
+                imageDao.save(first);
             }));
             try {
-                assertTrue(firstSaved.await(10, TimeUnit.SECONDS));
+                assertTrue(firstUpdate.await(10, TimeUnit.SECONDS));
                 var secondUpload = executor.submit(() -> transaction.executeWithoutResult(status -> {
                     secondStarted.countDown();
-                    postImageDao.save(second);
+                    imageDao.save(second);
                 }));
                 assertTrue(secondStarted.await(10, TimeUnit.SECONDS));
                 assertThrows(java.util.concurrent.TimeoutException.class,
