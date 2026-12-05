@@ -21,6 +21,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
@@ -65,20 +66,46 @@ class BlogApiMvcTest {
                 .andExpect(jsonPath("$.likesCount").value(0))
                 .andExpect(jsonPath("$.commentsCount").value(0));
 
+        mockMvc.perform(post("/api/posts/{id}/likes", id))
+                .andExpect(status().isOk())
+                .andExpect(content().string("1"));
+        mockMvc.perform(post("/api/posts/{id}/likes", id))
+                .andExpect(status().isOk())
+                .andExpect(content().string("2"));
+        mockMvc.perform(post("/api/posts/{postId}/comments", id)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "text", "Comment before update",
+                                "postId", id
+                        ))))
+                .andExpect(status().isCreated());
+
         String updateBody = objectMapper.writeValueAsString(Map.of(
                 "id", id,
                 "title", "Updated title",
                 "text", "Updated text",
-                "tags", List.of("kotlin")
+                "tags", List.of("kotlin", "backend")
         ));
 
         mockMvc.perform(put("/api/posts/{id}", id)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(updateBody))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(id))
                 .andExpect(jsonPath("$.title").value("Updated title"))
                 .andExpect(jsonPath("$.text").value("Updated text"))
-                .andExpect(jsonPath("$.tags[0]").value("kotlin"));
+                .andExpect(jsonPath("$.tags", containsInAnyOrder("kotlin", "backend")))
+                .andExpect(jsonPath("$.likesCount").value(2))
+                .andExpect(jsonPath("$.commentsCount").value(1));
+
+        mockMvc.perform(get("/api/posts/{id}", id))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(id))
+                .andExpect(jsonPath("$.title").value("Updated title"))
+                .andExpect(jsonPath("$.text").value("Updated text"))
+                .andExpect(jsonPath("$.tags", containsInAnyOrder("kotlin", "backend")))
+                .andExpect(jsonPath("$.likesCount").value(2))
+                .andExpect(jsonPath("$.commentsCount").value(1));
 
         mockMvc.perform(delete("/api/posts/{id}", id))
                 .andExpect(status().isOk());
