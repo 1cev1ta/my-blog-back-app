@@ -3,6 +3,7 @@ package ru.yandex.practicum.blog.service;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.context.jdbc.Sql;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -107,23 +108,24 @@ class PostServiceIntegrationTest {
 
     @Test
     void rollsBackContentAndTagsWhenTagReplacementFails() {
-        PostDetails created = createPost("Original", List.of("old"));
-        PostTagDao failingTagDao = mock(PostTagDao.class, delegatesTo(postTagDao));
-        doAnswer(invocation -> {
-            postTagDao.replaceTags(created.id(), List.of("new"));
-            throw new IllegalStateException("Tag replacement failed");
-        }).when(failingTagDao).replaceTags(created.id(), List.of("new"));
-        PostServiceImpl service = new PostServiceImpl(
-                postRepository, commentRepository, postQueryDao, failingTagDao);
-        TransactionTemplate transaction = new TransactionTemplate(transactionManager);
+        PostDetails created = createPost("Original", List.of("first", "second"));
+        jdbcTemplate.execute("ALTER TABLE post_tags ADD CONSTRAINT test_reject_tag"
+                + " CHECK (tag <> 'rejected')");
+        try {
+            assertThrows(DataIntegrityViolationException.class, () -> postService.updatePost(
+                    created.id(), new PostData("Updated", "New text", List.of("new", "rejected"))));
 
-        assertThrows(IllegalStateException.class, () -> transaction.execute(status -> service.updatePost(
-                created.id(), new PostData("Updated", "New text", List.of("new")))));
-
-        PostDetails loaded = postService.getPost(created.id());
-        assertEquals(created.title(), loaded.title());
-        assertEquals(created.text(), loaded.text());
-        assertEquals(created.tags(), loaded.tags());
+            PostDetails loaded = postService.getPost(created.id());
+            assertEquals(created.id(), loaded.id());
+            assertEquals(created.title(), loaded.title());
+            assertEquals(created.text(), loaded.text());
+            assertEquals(Set.copyOf(created.tags()), Set.copyOf(loaded.tags()));
+            assertEquals(created.tags().size(), loaded.tags().size());
+            assertEquals(created.likesCount(), loaded.likesCount());
+            assertEquals(created.commentsCount(), loaded.commentsCount());
+        } finally {
+            jdbcTemplate.execute("ALTER TABLE post_tags DROP CONSTRAINT test_reject_tag");
+        }
     }
 
     @Test
