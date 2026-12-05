@@ -273,6 +273,50 @@ class BlogApiMvcTest {
     }
 
     @Test
+    void rejectsAccessToCommentThroughAnotherPost() throws Exception {
+        long ownerPostId = createPost("Owner post", "Text", List.of());
+        long otherPostId = createPost("Other post", "Text", List.of());
+        MvcResult created = mockMvc.perform(post("/api/posts/{postId}/comments", ownerPostId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "text", "Original comment",
+                                "postId", ownerPostId
+                        ))))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long commentId = objectMapper.readTree(created.getResponse().getContentAsByteArray())
+                .get("id").asLong();
+
+        mockMvc.perform(get("/api/posts/{postId}/comments/{commentId}", otherPostId, commentId))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.status").value(404));
+
+        mockMvc.perform(put("/api/posts/{postId}/comments/{commentId}", otherPostId, commentId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "id", commentId,
+                                "text", "Changed comment",
+                                "postId", otherPostId
+                        ))))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.status").value(404));
+
+        mockMvc.perform(delete("/api/posts/{postId}/comments/{commentId}", otherPostId, commentId))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.status").value(404));
+
+        mockMvc.perform(get("/api/posts/{postId}/comments/{commentId}", ownerPostId, commentId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(commentId))
+                .andExpect(jsonPath("$.postId").value(ownerPostId))
+                .andExpect(jsonPath("$.text").value("Original comment"));
+
+        mockMvc.perform(get("/api/posts/{postId}/comments", otherPostId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(0));
+    }
+
+    @Test
     void rejectsUndefinedPostIdInCommentsRequest() throws Exception {
         mockMvc.perform(get("/api/posts/undefined/comments"))
                 .andExpect(status().isBadRequest())
