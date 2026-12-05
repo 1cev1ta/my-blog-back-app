@@ -109,22 +109,15 @@ public class PostServiceImpl implements PostService {
     @Override
     @Transactional
     public PostDetails updatePost(long id, PostData data) {
-        Post post = findPost(id);
+        findPost(id);
         NormalizedPost normalized = normalize(data);
 
-        post.setTitle(normalized.title());
-        post.setText(normalized.text());
-        Post saved = postRepository.save(post);
+        if (!postQueryDao.updateContent(id, normalized.title(), normalized.text())) {
+            throw new NotFoundException("Post with id " + id + " was not found");
+        }
         postTagDao.replaceTags(id, normalized.tags());
 
-        return new PostDetails(
-                saved.getId(),
-                saved.getTitle(),
-                saved.getText(),
-                normalized.tags(),
-                saved.getLikesCount(),
-                commentRepository.countByPostId(id)
-        );
+        return getPost(id);
     }
 
     @Override

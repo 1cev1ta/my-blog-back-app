@@ -65,6 +65,14 @@ public class JdbcPostQueryDao implements PostQueryDao {
     }
 
     @Override
+    public boolean updateContent(long postId, String title, String text) {
+        return jdbc.update(
+                "UPDATE posts SET title = :title, text = :text WHERE id = :postId",
+                Map.of("postId", postId, "title", title, "text", text)
+        ) > 0;
+    }
+
+    @Override
     public boolean incrementLikes(long postId) {
         int updated = jdbc.update(
                 "UPDATE posts SET likes_count = likes_count + 1 WHERE id = :postId",

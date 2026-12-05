@@ -1,7 +1,6 @@
 package ru.yandex.practicum.blog.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
@@ -9,14 +8,12 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.jdbc.Sql;
-import org.springframework.test.context.junit.jupiter.web.SpringJUnitWebConfig;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
-import org.springframework.test.web.servlet.setup.MockMvcBuilders;
-import org.springframework.web.context.WebApplicationContext;
-import ru.yandex.practicum.blog.config.RootConfig;
-import ru.yandex.practicum.blog.config.WebConfig;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -24,6 +21,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
@@ -35,21 +33,16 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringJUnitWebConfig(classes = {RootConfig.class, WebConfig.class})
+@SpringBootTest
+@AutoConfigureMockMvc
+@ActiveProfiles("test")
 @Sql(scripts = "/clean.sql", executionPhase = Sql.ExecutionPhase.BEFORE_TEST_METHOD)
 class BlogApiMvcTest {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Autowired
-    private WebApplicationContext webApplicationContext;
-
     private MockMvc mockMvc;
-
-    @BeforeEach
-    void setUp() {
-        mockMvc = MockMvcBuilders.webAppContextSetup(webApplicationContext).build();
-    }
 
     @Test
     void supportsFullPostLifecycle() throws Exception {
@@ -73,20 +66,46 @@ class BlogApiMvcTest {
                 .andExpect(jsonPath("$.likesCount").value(0))
                 .andExpect(jsonPath("$.commentsCount").value(0));
 
+        mockMvc.perform(post("/api/posts/{id}/likes", id))
+                .andExpect(status().isOk())
+                .andExpect(content().string("1"));
+        mockMvc.perform(post("/api/posts/{id}/likes", id))
+                .andExpect(status().isOk())
+                .andExpect(content().string("2"));
+        mockMvc.perform(post("/api/posts/{postId}/comments", id)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "text", "Comment before update",
+                                "postId", id
+                        ))))
+                .andExpect(status().isCreated());
+
         String updateBody = objectMapper.writeValueAsString(Map.of(
                 "id", id,
                 "title", "Updated title",
                 "text", "Updated text",
-                "tags", List.of("kotlin")
+                "tags", List.of("kotlin", "backend")
         ));
 
         mockMvc.perform(put("/api/posts/{id}", id)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(updateBody))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(id))
                 .andExpect(jsonPath("$.title").value("Updated title"))
                 .andExpect(jsonPath("$.text").value("Updated text"))
-                .andExpect(jsonPath("$.tags[0]").value("kotlin"));
+                .andExpect(jsonPath("$.tags", containsInAnyOrder("kotlin", "backend")))
+                .andExpect(jsonPath("$.likesCount").value(2))
+                .andExpect(jsonPath("$.commentsCount").value(1));
+
+        mockMvc.perform(get("/api/posts/{id}", id))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(id))
+                .andExpect(jsonPath("$.title").value("Updated title"))
+                .andExpect(jsonPath("$.text").value("Updated text"))
+                .andExpect(jsonPath("$.tags", containsInAnyOrder("kotlin", "backend")))
+                .andExpect(jsonPath("$.likesCount").value(2))
+                .andExpect(jsonPath("$.commentsCount").value(1));
 
         mockMvc.perform(delete("/api/posts/{id}", id))
                 .andExpect(status().isOk());
@@ -278,6 +297,50 @@ class BlogApiMvcTest {
         mockMvc.perform(get("/api/posts/{postId}/comments/{commentId}", postId, commentId))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.text").value("Original comment"));
+    }
+
+    @Test
+    void rejectsAccessToCommentThroughAnotherPost() throws Exception {
+        long ownerPostId = createPost("Owner post", "Text", List.of());
+        long otherPostId = createPost("Other post", "Text", List.of());
+        MvcResult created = mockMvc.perform(post("/api/posts/{postId}/comments", ownerPostId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "text", "Original comment",
+                                "postId", ownerPostId
+                        ))))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long commentId = objectMapper.readTree(created.getResponse().getContentAsByteArray())
+                .get("id").asLong();
+
+        mockMvc.perform(get("/api/posts/{postId}/comments/{commentId}", otherPostId, commentId))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.status").value(404));
+
+        mockMvc.perform(put("/api/posts/{postId}/comments/{commentId}", otherPostId, commentId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "id", commentId,
+                                "text", "Changed comment",
+                                "postId", otherPostId
+                        ))))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.status").value(404));
+
+        mockMvc.perform(delete("/api/posts/{postId}/comments/{commentId}", otherPostId, commentId))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.status").value(404));
+
+        mockMvc.perform(get("/api/posts/{postId}/comments/{commentId}", ownerPostId, commentId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(commentId))
+                .andExpect(jsonPath("$.postId").value(ownerPostId))
+                .andExpect(jsonPath("$.text").value("Original comment"));
+
+        mockMvc.perform(get("/api/posts/{postId}/comments", otherPostId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(0));
     }
 
     @Test

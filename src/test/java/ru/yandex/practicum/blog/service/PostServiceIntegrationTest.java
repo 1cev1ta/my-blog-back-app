@@ -3,9 +3,11 @@ package ru.yandex.practicum.blog.service;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.context.jdbc.Sql;
-import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
-import ru.yandex.practicum.blog.config.RootConfig;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.test.context.ActiveProfiles;
 import ru.yandex.practicum.blog.exception.BadRequestException;
 import ru.yandex.practicum.blog.exception.NotFoundException;
 import ru.yandex.practicum.blog.model.PageResult;
@@ -15,6 +17,20 @@ import ru.yandex.practicum.blog.model.PostSummary;
 
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import ru.yandex.practicum.blog.dao.PostRepository;
+import ru.yandex.practicum.blog.dao.CommentRepository;
+import ru.yandex.practicum.blog.dao.PostQueryDao;
+import ru.yandex.practicum.blog.dao.PostTagDao;
+import ru.yandex.practicum.blog.service.impl.PostServiceImpl;
+
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -22,7 +38,9 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-@SpringJUnitConfig(RootConfig.class)
+@SpringBootTest
+@AutoConfigureMockMvc
+@ActiveProfiles("test")
 @Sql(scripts = "/clean.sql", executionPhase = Sql.ExecutionPhase.BEFORE_TEST_METHOD)
 class PostServiceIntegrationTest {
 
@@ -37,6 +55,78 @@ class PostServiceIntegrationTest {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
+
+    @Autowired
+    private PostRepository postRepository;
+
+    @Autowired
+    private CommentRepository commentRepository;
+
+    @Autowired
+    private PostQueryDao postQueryDao;
+
+    @Autowired
+    private PostTagDao postTagDao;
+
+    @Test
+    void keepsConcurrentLikeWhenUpdatingPost() throws Exception {
+        PostDetails created = createPost("Original", List.of("old"));
+        CountDownLatch postRead = new CountDownLatch(1);
+        CountDownLatch likeCommitted = new CountDownLatch(1);
+        PostRepository delayedRepository = mock(PostRepository.class, delegatesTo(postRepository));
+        doAnswer(invocation -> {
+            var result = postRepository.findById(created.id());
+            postRead.countDown();
+            assertTrue(likeCommitted.await(10, TimeUnit.SECONDS));
+            return result;
+        }).when(delayedRepository).findById(created.id());
+        PostServiceImpl service = new PostServiceImpl(
+                delayedRepository, commentRepository, postQueryDao, postTagDao);
+        TransactionTemplate transaction = new TransactionTemplate(transactionManager);
+
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var update = executor.submit(() -> transaction.execute(status -> service.updatePost(
+                    created.id(), new PostData("Updated", "New text", List.of("new")))));
+            try {
+                assertTrue(postRead.await(10, TimeUnit.SECONDS));
+                var like = executor.submit(() -> postService.addLike(created.id()));
+                assertEquals(1L, like.get(10, TimeUnit.SECONDS));
+            } finally {
+                likeCommitted.countDown();
+            }
+            assertEquals(1L, update.get(10, TimeUnit.SECONDS).likesCount());
+        }
+        PostDetails loaded = postService.getPost(created.id());
+        assertEquals("Updated", loaded.title());
+        assertEquals("New text", loaded.text());
+        assertEquals(List.of("new"), loaded.tags());
+        assertEquals(1L, loaded.likesCount());
+    }
+
+    @Test
+    void rollsBackContentAndTagsWhenTagReplacementFails() {
+        PostDetails created = createPost("Original", List.of("first", "second"));
+        jdbcTemplate.execute("ALTER TABLE post_tags ADD CONSTRAINT test_reject_tag"
+                + " CHECK (tag <> 'rejected')");
+        try {
+            assertThrows(DataIntegrityViolationException.class, () -> postService.updatePost(
+                    created.id(), new PostData("Updated", "New text", List.of("new", "rejected"))));
+
+            PostDetails loaded = postService.getPost(created.id());
+            assertEquals(created.id(), loaded.id());
+            assertEquals(created.title(), loaded.title());
+            assertEquals(created.text(), loaded.text());
+            assertEquals(Set.copyOf(created.tags()), Set.copyOf(loaded.tags()));
+            assertEquals(created.tags().size(), loaded.tags().size());
+            assertEquals(created.likesCount(), loaded.likesCount());
+            assertEquals(created.commentsCount(), loaded.commentsCount());
+        } finally {
+            jdbcTemplate.execute("ALTER TABLE post_tags DROP CONSTRAINT test_reject_tag");
+        }
+    }
 
     @Test
     void createsPostWithNormalizedTagsAndLoadsItBack() {
